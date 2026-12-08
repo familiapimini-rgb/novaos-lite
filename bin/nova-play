@@ -1,0 +1,109 @@
+#!/bin/sh
+# Comprueba si este equipo puede abrir Fortnite (EAC v2) y Warframe.
+# No esconde Linux, no toca EAC y no salta Secure Boot.
+set -eu
+OSR=${NOVA_OS_RELEASE:-/etc/os-release}
+SB=${NOVA_SB:-}
+TPM=${NOVA_TPM:-}
+
+distro_id() {
+  if [ -r "$OSR" ]; then
+    sed -n 's/^ID=//p' "$OSR" | head -n 1 | tr -d '"'
+  else
+    echo desconocida
+  fi
+}
+
+secure_boot() {
+  if [ -n "$SB" ]; then
+    echo "$SB"
+    return
+  fi
+  if command -v mokutil >/dev/null 2>&1; then
+    if mokutil --sb-state 2>/dev/null | grep -qi 'enabled'; then
+      echo enabled
+      return
+    fi
+    echo disabled
+    return
+  fi
+  echo desconocido
+}
+
+tpm_ok() {
+  if [ -n "$TPM" ]; then
+    echo "$TPM"
+    return
+  fi
+  if [ -e /dev/tpm0 ] || [ -d /sys/class/tpm/tpm0 ]; then
+    echo si
+  else
+    echo no
+  fi
+}
+
+cmd_check() {
+  id=$(distro_id)
+  sb=$(secure_boot)
+  tp=$(tpm_ok)
+  echo "distro=$id"
+  echo "secureboot=$sb"
+  echo "tpm=$tp"
+  echo "gpu=Intel Iris Xe en la X1502VA. Fortnite y Warframe van en bajo o 720p, no en ultra."
+  case "$id" in
+    ubuntu|fedora|bazzite|cachyos|omarchy) tested=si ;;
+    *) tested=no ;;
+  esac
+  echo "distro_probada_por_epic=$tested"
+  if [ "$sb" = enabled ] && [ "$tp" = si ] && [ "$tested" = si ]; then
+    echo "fortnite=puede-probarse"
+    echo "nota=Epic Games Launcher, Fortnite, y EAC v2 se instala solo. Beta desde el 2 dic 2026. Sin torneos. Secure Boot con una clave que Epic reconozca."
+  else
+    echo "fortnite=faltan-requisitos"
+    echo "nota=Hace falta Secure Boot encendido, TPM y una distro que Epic haya probado (Ubuntu, Fedora, Bazzite, CachyOS u Omarchy). Un kernel propio sin esa clave no entra."
+  fi
+  echo "warframe=steam-proton"
+  echo "warframe_app=230410"
+  echo "warframe_nota=En ProtonDB está en Gold y en Steam Deck figura Verified. Se abre con Proton, sin trampas. Si el ratón se traba, usa ventana sin bordes."
+}
+
+cmd_warframe() {
+  if ! command -v steam >/dev/null 2>&1; then
+    echo "falta steam" >&2
+    exit 1
+  fi
+  exec steam steam://rungameid/230410
+}
+
+cmd_fortnite() {
+  cmd_check
+  echo "lanzador=Epic Games Launcher (la vista previa). No está en Steam."
+  echo "guia=https://www.easy.ac/support/articles#linux-setup"
+}
+
+cmd_selftest() {
+  tmp=$(mktemp)
+  printf '%s\n' 'ID=ubuntu' > "$tmp"
+  out=$(NOVA_OS_RELEASE="$tmp" NOVA_SB=enabled NOVA_TPM=si "$0" check)
+  printf '%s\n' "$out" | grep -q 'fortnite=puede-probarse' || {
+    echo "play: ubuntu debería poder probarse" >&2
+    exit 1
+  }
+  printf '%s\n' 'ID=alpine' > "$tmp"
+  out=$(NOVA_OS_RELEASE="$tmp" NOVA_SB=disabled NOVA_TPM=no "$0" check)
+  printf '%s\n' "$out" | grep -q 'fortnite=faltan-requisitos' || {
+    echo "play: alpine no cumple" >&2
+    exit 1
+  }
+  rm -f "$tmp"
+  echo "play=ok"
+}
+
+cmd=${1:-check}
+case "$cmd" in
+  check) cmd_check ;;
+  fortnite) cmd_fortnite ;;
+  warframe) cmd_warframe ;;
+  selftest) cmd_selftest ;;
+  *) echo "uso: nova-play check|fortnite|warframe|selftest" >&2; exit 1 ;;
+esac

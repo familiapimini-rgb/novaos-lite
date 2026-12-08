@@ -1,0 +1,106 @@
+#!/bin/sh
+# Limita la CPU si la temperatura pasa el tope. Duerme 1 s. No es un demonio pesado.
+set -eu
+SYS=${NOVA_SYS:-/sys}
+LIMIT=${NOVA_TEMP_LIMIT:-85}
+RESTORE=${NOVA_TEMP_RESTORE:-78}
+FLOOR=${NOVA_PERF_FLOOR:-45}
+DRY=${NOVA_DRY:-0}
+STATE=${NOVA_STATE:-/run/nova-therm.state}
+
+temp_c() {
+  best=0
+  found=0
+  for z in "$SYS"/class/thermal/thermal_zone*/temp; do
+    [ -r "$z" ] || continue
+    raw=$(tr -d ' \r' < "$z")
+    case "$raw" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    c=$((raw / 1000))
+    found=1
+    if [ "$c" -gt "$best" ]; then best=$c; fi
+  done
+  if [ "$found" = 0 ]; then
+    echo "?"
+  else
+    echo "$best"
+  fi
+}
+
+perf_file() {
+  printf '%s\n' "$SYS/devices/system/cpu/intel_pstate/max_perf_pct"
+}
+
+cmd_once() {
+  t=$(temp_c)
+  echo "temp_c=$t"
+  echo "limite=$LIMIT"
+  echo "restaura=$RESTORE"
+  if [ "$t" = "?" ]; then
+    echo "estado=sin-sensor"
+    return 0
+  fi
+  pf=$(perf_file)
+  if [ "$t" -ge "$LIMIT" ]; then
+    echo "estado=recorte"
+    echo "perf=$FLOOR"
+    if [ "$DRY" = 1 ]; then
+      return 0
+    fi
+    if [ ! -w "$pf" ]; then
+      echo "nota=no puedo escribir $pf (hace falta root)" >&2
+      return 0
+    fi
+    if [ ! -f "$STATE" ]; then
+      cat "$pf" > "$STATE" 2>/dev/null || echo 100 > "$STATE"
+    fi
+    echo "$FLOOR" > "$pf"
+  elif [ "$t" -le "$RESTORE" ]; then
+    echo "estado=normal"
+    if [ "$DRY" = 1 ]; then
+      return 0
+    fi
+    if [ -f "$STATE" ] && [ -w "$pf" ]; then
+      cat "$STATE" > "$pf"
+      rm -f "$STATE"
+    fi
+  else
+    echo "estado=holgura"
+  fi
+}
+
+cmd_run() {
+  while true; do
+    cmd_once
+    sleep "${NOVA_TEMP_INTERVAL:-1}"
+  done
+}
+
+cmd_selftest() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/class/thermal/thermal_zone0" "$tmp/devices/system/cpu/intel_pstate"
+  echo 90000 > "$tmp/class/thermal/thermal_zone0/temp"
+  echo 100 > "$tmp/devices/system/cpu/intel_pstate/max_perf_pct"
+  out=$(NOVA_SYS="$tmp" NOVA_DRY=1 NOVA_TEMP_LIMIT=85 "$0" once)
+  printf '%s\n' "$out" | grep -q 'estado=recorte' || {
+    echo "therm: esperaba recorte" >&2
+    exit 1
+  }
+  echo 70000 > "$tmp/class/thermal/thermal_zone0/temp"
+  out=$(NOVA_SYS="$tmp" NOVA_DRY=1 NOVA_TEMP_LIMIT=85 NOVA_TEMP_RESTORE=78 "$0" once)
+  printf '%s\n' "$out" | grep -q 'estado=normal' || {
+    echo "therm: esperaba normal" >&2
+    exit 1
+  }
+  rm -rf "$tmp"
+  echo "therm=ok"
+}
+
+cmd=${1:-once}
+case "$cmd" in
+  once) cmd_once ;;
+  run) cmd_run ;;
+  selftest) cmd_selftest ;;
+  *) echo "uso: nova-therm once|run|selftest" >&2; exit 1 ;;
+esac

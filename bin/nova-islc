@@ -1,0 +1,84 @@
+#!/bin/sh
+# Equivalente ligero de ISLC. Linux no tiene "standby list" de Windows.
+# Si la RAM libre baja del suelo y la caché está muy alta, suelta solo la page cache.
+# Intervalo de 5 s. No corre en bucle cerrado.
+set -eu
+MEM=${NOVA_MEMINFO:-/proc/meminfo}
+FLOOR=${NOVA_ISLC_FLOOR_MB:-900}
+CACHE=${NOVA_ISLC_CACHE_MB:-700}
+DRY=${NOVA_DRY:-0}
+DROP=${NOVA_DROP:-/proc/sys/vm/drop_caches}
+
+kb_of() {
+  key=$1
+  awk -v k="$key" '$1 == k":" { print $2; exit }' "$MEM"
+}
+
+cmd_once() {
+  avail=$(kb_of MemAvailable)
+  cached=$(kb_of Cached)
+  if [ -z "$avail" ] || [ -z "$cached" ]; then
+    echo "estado=sin-meminfo"
+    return 0
+  fi
+  avail_mb=$((avail / 1024))
+  cache_mb=$((cached / 1024))
+  echo "libre_mb=$avail_mb"
+  echo "cache_mb=$cache_mb"
+  echo "suelo_mb=$FLOOR"
+  if [ "$avail_mb" -lt "$FLOOR" ] && [ "$cache_mb" -gt "$CACHE" ]; then
+    echo "estado=limpiar"
+    if [ "$DRY" = 1 ]; then
+      return 0
+    fi
+    if [ "$(id -u)" != 0 ] || [ ! -w "$DROP" ]; then
+      echo "nota=hace falta root para soltar la caché" >&2
+      return 0
+    fi
+    sync
+    echo 1 > "$DROP"
+  else
+    echo "estado=quieto"
+  fi
+}
+
+cmd_run() {
+  while true; do
+    cmd_once
+    sleep "${NOVA_ISLC_INTERVAL:-5}"
+  done
+}
+
+cmd_selftest() {
+  tmp=$(mktemp)
+  cat > "$tmp" <<'EOF'
+MemTotal:        8000000 kB
+MemAvailable:     600000 kB
+Cached:          2500000 kB
+EOF
+  out=$(NOVA_MEMINFO="$tmp" NOVA_DRY=1 NOVA_ISLC_FLOOR_MB=900 NOVA_ISLC_CACHE_MB=700 "$0" once)
+  printf '%s\n' "$out" | grep -q 'estado=limpiar' || {
+    echo "islc: esperaba limpiar" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  }
+  cat > "$tmp" <<'EOF'
+MemAvailable:    4000000 kB
+Cached:          2500000 kB
+EOF
+  out=$(NOVA_MEMINFO="$tmp" NOVA_DRY=1 "$0" once)
+  printf '%s\n' "$out" | grep -q 'estado=quieto' || {
+    echo "islc: esperaba quieto" >&2
+    exit 1
+  }
+  rm -f "$tmp"
+  echo "islc=ok"
+}
+
+cmd=${1:-once}
+case "$cmd" in
+  once) cmd_once ;;
+  run) cmd_run ;;
+  selftest) cmd_selftest ;;
+  *) echo "uso: nova-islc once|run|selftest" >&2; exit 1 ;;
+esac

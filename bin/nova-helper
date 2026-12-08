@@ -1,0 +1,127 @@
+#!/bin/sh
+# Acompañante tipo G-Helper para la Vivobook X1502VA.
+# Solo escribe lo que el kernel ya expone. No toca la EC a ciegas.
+set -eu
+SYS=${NOVA_SYS:-/sys}
+DRY=${NOVA_DRY:-0}
+
+bat_file() {
+  for b in "$SYS"/class/power_supply/BAT*/charge_control_end_threshold; do
+    [ -e "$b" ] && { printf '%s\n' "$b"; return; }
+  done
+  return 1
+}
+
+profile_file() {
+  p="$SYS/firmware/acpi/platform_profile"
+  [ -e "$p" ] && printf '%s\n' "$p"
+}
+
+cmd_status() {
+  echo "modelo=X1502VA"
+  echo "gpu=Intel Iris Xe (este equipo no trae NVIDIA)"
+  if bf=$(bat_file); then
+    echo "carga_tope=$(cat "$bf")"
+  else
+    echo "carga_tope=no-expuesta"
+  fi
+  if pf=$(profile_file); then
+    echo "perfil=$(cat "$pf")"
+  else
+    echo "perfil=no-expuesto"
+  fi
+  pwm=$(find "$SYS/class/hwmon" -name 'pwm1' 2>/dev/null | head -n 1 || true)
+  if [ -n "$pwm" ]; then
+    echo "ventilador=pwm"
+  else
+    echo "ventilador=no-expuesto"
+    echo "nota=La X1502VA suele no dejar el ventilador al kernel. No escribo la EC."
+  fi
+}
+
+apply_profile() {
+  name=$1
+  perf=$2
+  pf=$(profile_file || true)
+  pstate="$SYS/devices/system/cpu/intel_pstate/max_perf_pct"
+  echo "perfil_pedido=$name"
+  echo "perf=$perf"
+  if [ "$DRY" = 1 ]; then
+    echo "estado=plan"
+    return 0
+  fi
+  if [ -n "$pf" ] && [ -w "$pf" ]; then
+    echo "$name" > "$pf"
+  fi
+  if [ -w "$pstate" ]; then
+    echo "$perf" > "$pstate"
+  fi
+  if [ ! -w "${pf:-/no}" ] && [ ! -w "$pstate" ]; then
+    echo "nota=hace falta root y el módulo asus_wmi o intel_pstate" >&2
+  fi
+  echo "estado=aplicado"
+}
+
+cmd_mode() {
+  case "${1:-}" in
+    quiet|silencio) apply_profile quiet 55 ;;
+    balanced|equilibrio) apply_profile balanced 100 ;;
+    performance|rendimiento) apply_profile performance 100 ;;
+    *) echo "uso: nova-helper mode silencio|equilibrio|rendimiento" >&2; exit 1 ;;
+  esac
+}
+
+cmd_charge() {
+  n=${1:-}
+  case "$n" in
+    60|80|100) ;;
+    *) echo "uso: nova-helper charge 60|80|100" >&2; exit 1 ;;
+  esac
+  echo "carga_tope=$n"
+  if [ "$DRY" = 1 ]; then
+    echo "estado=plan"
+    return 0
+  fi
+  if bf=$(bat_file) && [ -w "$bf" ]; then
+    echo "$n" > "$bf"
+    echo "estado=aplicado"
+  else
+    echo "estado=no-expuesto"
+    echo "nota=El kernel no publicó charge_control_end_threshold." >&2
+  fi
+}
+
+cmd_selftest() {
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/class/power_supply/BAT0" "$tmp/firmware/acpi" "$tmp/devices/system/cpu/intel_pstate"
+  echo 100 > "$tmp/class/power_supply/BAT0/charge_control_end_threshold"
+  echo balanced > "$tmp/firmware/acpi/platform_profile"
+  echo 100 > "$tmp/devices/system/cpu/intel_pstate/max_perf_pct"
+  out=$(NOVA_SYS="$tmp" NOVA_DRY=1 "$0" mode silencio)
+  printf '%s\n' "$out" | grep -q 'perfil_pedido=quiet' || {
+    echo "helper: modo" >&2
+    exit 1
+  }
+  out=$(NOVA_SYS="$tmp" NOVA_DRY=1 "$0" charge 80)
+  printf '%s\n' "$out" | grep -q 'carga_tope=80' || {
+    echo "helper: carga" >&2
+    exit 1
+  }
+  out=$(NOVA_SYS="$tmp" "$0" status)
+  printf '%s\n' "$out" | grep -q 'ventilador=no-expuesto' || {
+    echo "helper: ventilador" >&2
+    exit 1
+  }
+  rm -rf "$tmp"
+  echo "helper=ok"
+}
+
+cmd=${1:-status}
+shift || true
+case "$cmd" in
+  status) cmd_status ;;
+  mode) cmd_mode "$@" ;;
+  charge) cmd_charge "$@" ;;
+  selftest) cmd_selftest ;;
+  *) echo "uso: nova-helper status|mode|charge|selftest" >&2; exit 1 ;;
+esac
